@@ -129,6 +129,14 @@ enum UsageFailure {
             ?? "\(service) hat keine erkennbaren Nutzungsdaten geliefert. Prüfe \(command) im Terminal."
     }
 
+    /// Codex answered, but with an error instead of limits.
+    static func codexErrorMessage(_ problem: String) -> String {
+        let compact = Terminal.compact(problem)
+        let rejected = ["401unauthorized", "signinginagain", "signinagain"].contains { compact.contains($0) }
+        return authenticationMessage(service: "Codex", output: rejected ? "login required" : problem)
+            ?? "Codex konnte die Nutzungsdaten nicht abrufen. Prüfe deine Internetverbindung und /status im Terminal."
+    }
+
     static func unresponsiveMessage(service: String, command: String, output: String, ended: Bool) -> String {
         authenticationMessage(service: service, output: output)
             ?? (ended
@@ -563,8 +571,8 @@ enum ScriptRunner {
 }
 
 /// Asks Codex for its limits as data. `codex app-server` is the interface Codex's own
-/// editor extensions use: JSON messages, one per line, over stdin and stdout. Reading them off the
-/// terminal screen failed whenever Codex repainted only part of it.
+/// editor extensions use: JSON messages, one per line, over stdin and stdout. Reading the
+/// limits off the terminal screen failed whenever Codex repainted only part of it.
 enum CodexAppServer {
     static let rateLimitsRequest = 2
     private static let initializeRequest = 1
@@ -572,9 +580,15 @@ enum CodexAppServer {
     /// The line that answers `account/rateLimits/read`.
     static func readRateLimits(executable: String, timeout: TimeInterval = 28) throws -> String {
         let process = Process()
-        // The login shell supplies the PATH: Codex installed with npm needs `node`.
+        // The login shell supplies the PATH: Codex installed with npm needs `node`. The user's
+        // profile runs in that shell, so it gets /dev/null; only Codex gets the real pipes.
+        // Otherwise the profile could swallow a request or print into the first answer.
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
-        process.arguments = ["-lc", "exec \"$0\" app-server", executable]
+        process.arguments = [
+            "-c",
+            #"exec 3<&0 4>&1 </dev/null >/dev/null; exec /bin/sh -lc 'exec "$0" app-server <&3 >&4 3<&- 4>&-' "$0""#,
+            executable,
+        ]
         process.currentDirectoryURL = try ScriptRunner.probeDirectory()
         let input = Pipe()
         let output = Pipe()
@@ -726,33 +740,41 @@ enum Parsers {
 
     /// Reads the app-server's answer to `account/rateLimits/read`, one JSON message per line.
     static func codex(_ text: String) -> ServiceUsage {
-        let answer = text.split(whereSeparator: \.isNewline).lazy
-            .compactMap { CodexAppServer.answer(in: Data($0.utf8), to: CodexAppServer.rateLimitsRequest) }
+        // Split at line feeds only: JSON strings may contain other Unicode line separators.
+        let answer = Data(text.utf8).split(separator: 0x0A).lazy
+            .compactMap { CodexAppServer.answer(in: Data($0), to: CodexAppServer.rateLimitsRequest) }
             .first
-        let limits = (answer?["result"] as? [String: Any])?["rateLimits"] as? [String: Any]
-        let windows = [("primary", 300), ("secondary", 10_080)].compactMap { key, usualMinutes in
-            (limits?[key] as? [String: Any]).flatMap { codexWindow($0, usualMinutes: usualMinutes) }
-        }
-        guard windows.isEmpty else {
-            return ServiceUsage(service: "codex", ok: true, windows: windows, error: nil, rawExcerpt: nil)
-        }
         // Only the error text is passed on: a full answer also names the account.
-        let problem = (answer?["error"] as? [String: Any])?["message"] as? String
-        return .failure(
-            service: "codex",
-            error: UsageFailure.unrecognizedDataMessage(service: "Codex", command: "/status", output: problem ?? ""),
-            raw: problem
-        )
+        if let problem = (answer?["error"] as? [String: Any])?["message"] as? String {
+            return .failure(service: "codex", error: UsageFailure.codexErrorMessage(problem), raw: problem)
+        }
+
+        let limits = (answer?["result"] as? [String: Any])?["rateLimits"] as? [String: Any]
+        var windows: [LimitWindow] = []
+        for (key, usualMinutes) in [("primary", 300), ("secondary", 10_080)] {
+            guard let values = limits?[key] as? [String: Any],
+                  let window = codexWindow(values, usualMinutes: usualMinutes),
+                  // The app tells windows apart by name.
+                  !windows.contains(where: { $0.name == window.name })
+            else { continue }
+            windows.append(window)
+        }
+        return windows.isEmpty
+            ? .failure(
+                service: "codex",
+                error: UsageFailure.unrecognizedDataMessage(service: "Codex", command: "/status", output: "")
+            )
+            : ServiceUsage(service: "codex", ok: true, windows: windows, error: nil, rawExcerpt: nil)
     }
 
     /// The length names the window, because a plan may have only a weekly one and report it
-    /// first. Lengths other than five hours and a week are not shown.
+    /// first. It may be off by a few minutes; clearly different lengths are not shown.
     private static func codexWindow(_ window: [String: Any], usualMinutes: Int) -> LimitWindow? {
         guard let used = (window["usedPercent"] as? NSNumber)?.intValue else { return nil }
         let name: String
         switch (window["windowDurationMins"] as? NSNumber)?.intValue ?? usualMinutes {
-        case 300: name = "5h limit"
-        case 10_080: name = "Weekly limit"
+        case 285...315: name = "5h limit"
+        case 9_576...10_584: name = "Weekly limit"
         default: return nil
         }
         let percentUsed = boundedPercentage(used)

@@ -98,6 +98,42 @@ class LimitParserTests(unittest.TestCase):
             {"name": "Weekly limit", "percent_used": 100, "percent_left": 0},
         ])
 
+    def test_tolerates_slightly_different_codex_window_lengths(self):
+        result = self.parse("codex", self.codex_answer(
+            primary={"usedPercent": 30, "windowDurationMins": 299},
+            secondary={"usedPercent": 40, "windowDurationMins": 10079},
+        ))
+
+        self.assertEqual([window["name"] for window in result["windows"]], ["5h limit", "Weekly limit"])
+
+    def test_never_reports_two_codex_windows_with_one_name(self):
+        result = self.parse("codex", self.codex_answer(
+            primary={"usedPercent": 20, "windowDurationMins": 10080},
+            secondary={"usedPercent": 5, "windowDurationMins": None},
+        ))
+
+        self.assertEqual([(w["name"], w["percent_used"]) for w in result["windows"]], [("Weekly limit", 20)])
+
+    def test_accepts_unicode_line_separators_in_the_codex_answer(self):
+        answer = json.loads(self.codex_answer(primary={"usedPercent": 40, "windowDurationMins": 300}))
+        answer["result"]["rateLimitUpsell"] = {"title": "a\u2028b\u0085c"}
+        result = self.parse("codex", json.dumps(answer, ensure_ascii=False))
+
+        self.assertTrue(result["ok"])
+
+    def test_explains_codex_errors(self):
+        prefix = "failed to fetch codex rate limits: "
+        cases = {
+            prefix + "GET https://chatgpt.com/backend-api/wham/usage failed: 401 Unauthorized": "nicht angemeldet",
+            prefix + "error sending request for url (https://chatgpt.com/backend-api/wham/usage)": "Internetverbindung",
+        }
+        for message, expected in cases.items():
+            with self.subTest(message=message):
+                result = self.parse("codex", json.dumps({"id": 2, "error": {"code": -32603, "message": message}}))
+
+                self.assertFalse(result["ok"])
+                self.assertIn(expected, result["error"])
+
     def test_keeps_the_codex_account_out_of_failures(self):
         result = self.parse("codex", self.codex_answer())
 

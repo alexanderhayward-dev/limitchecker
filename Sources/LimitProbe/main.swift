@@ -8,7 +8,7 @@ struct LimitWindow: Codable {
     let name: String
     let percentUsed: Int
     let percentLeft: Int
-    let resets: String
+    let resets: String?
 
     enum CodingKeys: String, CodingKey {
         case name
@@ -562,6 +562,103 @@ enum ScriptRunner {
     }
 }
 
+/// Asks Codex for its limits as data. `codex app-server` is the interface Codex's own
+/// editor extensions use: JSON messages, one per line, over stdin and stdout. Reading them off the
+/// terminal screen failed whenever Codex repainted only part of it.
+enum CodexAppServer {
+    static let rateLimitsRequest = 2
+    private static let initializeRequest = 1
+
+    /// The line that answers `account/rateLimits/read`.
+    static func readRateLimits(executable: String, timeout: TimeInterval = 28) throws -> String {
+        let process = Process()
+        // The login shell supplies the PATH: Codex installed with npm needs `node`.
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = ["-lc", "exec \"$0\" app-server", executable]
+        process.currentDirectoryURL = try ScriptRunner.probeDirectory()
+        let input = Pipe()
+        let output = Pipe()
+        process.standardInput = input
+        process.standardOutput = output
+        process.standardError = FileHandle.nullDevice
+        // Writing to a Codex that has already quit must fail, not kill this helper.
+        _ = fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+
+        try process.run()
+        guard ChildRegistry.shared.register(process.processIdentifier) else {
+            process.terminate()
+            throw ProbeError.message("Codex: Abfrage wurde abgebrochen.")
+        }
+        defer {
+            // The app-server quits by itself once its input closes.
+            try? input.fileHandleForWriting.close()
+            if !waitForExit(process) {
+                process.terminate()
+                if !waitForExit(process) { _ = kill(process.processIdentifier, SIGKILL) }
+            }
+            ChildRegistry.shared.unregister(process.processIdentifier)
+        }
+
+        func send(_ message: [String: Any]) {
+            guard var data = try? JSONSerialization.data(withJSONObject: message) else { return }
+            data.append(0x0A)
+            try? input.fileHandleForWriting.write(contentsOf: data)
+        }
+
+        send([
+            "id": initializeRequest,
+            "method": "initialize",
+            "params": ["clientInfo": ["name": "limitchecker", "version": "1"]],
+        ])
+
+        let descriptor = output.fileHandleForReading.fileDescriptor
+        let deadline = ProcessInfo.processInfo.systemUptime + timeout
+        var pending = Data()
+        var ended = false
+        while !ended {
+            let remaining = deadline - ProcessInfo.processInfo.systemUptime
+            guard remaining > 0 else { break }
+            var poller = pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)
+            guard poll(&poller, 1, Int32(remaining * 1_000) + 1) > 0 else { continue }
+
+            var buffer = [UInt8](repeating: 0, count: 65_536)
+            let count = Darwin.read(descriptor, &buffer, buffer.count)
+            if count > 0 { pending.append(contentsOf: buffer.prefix(count)) }
+            ended = count == 0
+
+            while let newline = pending.firstIndex(of: 0x0A) {
+                let line = Data(pending[..<newline])
+                pending = Data(pending[pending.index(after: newline)...])
+                if answer(in: line, to: initializeRequest) != nil {
+                    send(["method": "initialized"])
+                    send(["id": rateLimitsRequest, "method": "account/rateLimits/read"])
+                } else if answer(in: line, to: rateLimitsRequest) != nil {
+                    return String(decoding: line, as: UTF8.self)
+                }
+            }
+        }
+        throw ProbeError.message(
+            UsageFailure.unresponsiveMessage(service: "Codex", command: "/status", output: "", ended: ended)
+        )
+    }
+
+    /// Nil for anything else on the stream: notifications, the server's own requests, and
+    /// whatever a login script prints.
+    static func answer(in line: Data, to request: Int) -> [String: Any]? {
+        guard let message = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+              message["method"] == nil,
+              (message["id"] as? NSNumber)?.intValue == request
+        else { return nil }
+        return message
+    }
+
+    private static func waitForExit(_ process: Process) -> Bool {
+        let deadline = ProcessInfo.processInfo.systemUptime + 1
+        while process.isRunning && ProcessInfo.processInfo.systemUptime < deadline { usleep(20_000) }
+        return !process.isRunning
+    }
+}
+
 enum Executables {
     static func claude() -> String? {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
@@ -627,24 +724,54 @@ enum Parsers {
             : ServiceUsage(service: "claude", ok: true, windows: windows, error: nil, rawExcerpt: nil)
     }
 
+    /// Reads the app-server's answer to `account/rateLimits/read`, one JSON message per line.
     static func codex(_ text: String) -> ServiceUsage {
-        let clean = Terminal.collapsed(text)
-        var windows: [LimitWindow] = []
-        if let match = firstMatch(#"(?i)5h limit:\s+(?:\[[^\]]+\]\s+)?(\d{1,3})%\s+left\s+\(resets\s+([^)]+)\)"#, in: clean), let left = Int(match[1]) {
-            let percentLeft = boundedPercentage(left)
-            windows.append(LimitWindow(name: "5h limit", percentUsed: 100 - percentLeft, percentLeft: percentLeft, resets: match[2]))
+        let answer = text.split(whereSeparator: \.isNewline).lazy
+            .compactMap { CodexAppServer.answer(in: Data($0.utf8), to: CodexAppServer.rateLimitsRequest) }
+            .first
+        let limits = (answer?["result"] as? [String: Any])?["rateLimits"] as? [String: Any]
+        let windows = [("primary", 300), ("secondary", 10_080)].compactMap { key, usualMinutes in
+            (limits?[key] as? [String: Any]).flatMap { codexWindow($0, usualMinutes: usualMinutes) }
         }
-        if let match = firstMatch(#"(?i)Weekly limit:\s+(?:\[[^\]]+\]\s+)?(\d{1,3})%\s+left\s+\(resets\s+([^)]+)\)"#, in: clean), let left = Int(match[1]) {
-            let percentLeft = boundedPercentage(left)
-            windows.append(LimitWindow(name: "Weekly limit", percentUsed: 100 - percentLeft, percentLeft: percentLeft, resets: match[2]))
+        guard windows.isEmpty else {
+            return ServiceUsage(service: "codex", ok: true, windows: windows, error: nil, rawExcerpt: nil)
         }
-        return windows.isEmpty
-            ? .failure(
-                service: "codex",
-                error: UsageFailure.unrecognizedDataMessage(service: "Codex", command: "/status", output: clean),
-                raw: String(clean.suffix(2_000))
-            )
-            : ServiceUsage(service: "codex", ok: true, windows: windows, error: nil, rawExcerpt: nil)
+        // Only the error text is passed on: a full answer also names the account.
+        let problem = (answer?["error"] as? [String: Any])?["message"] as? String
+        return .failure(
+            service: "codex",
+            error: UsageFailure.unrecognizedDataMessage(service: "Codex", command: "/status", output: problem ?? ""),
+            raw: problem
+        )
+    }
+
+    /// The length names the window, because a plan may have only a weekly one and report it
+    /// first. Lengths other than five hours and a week are not shown.
+    private static func codexWindow(_ window: [String: Any], usualMinutes: Int) -> LimitWindow? {
+        guard let used = (window["usedPercent"] as? NSNumber)?.intValue else { return nil }
+        let name: String
+        switch (window["windowDurationMins"] as? NSNumber)?.intValue ?? usualMinutes {
+        case 300: name = "5h limit"
+        case 10_080: name = "Weekly limit"
+        default: return nil
+        }
+        let percentUsed = boundedPercentage(used)
+        return LimitWindow(
+            name: name,
+            percentUsed: percentUsed,
+            percentLeft: 100 - percentUsed,
+            resets: (window["resetsAt"] as? NSNumber).map { resetText(Date(timeIntervalSince1970: $0.doubleValue)) }
+        )
+    }
+
+    /// "08:15 on 31 Dec (UTC)": the app reads wall-clock text. With date and zone it is one
+    /// fixed instant, also on the night the clocks change.
+    private static func resetText(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(identifier: "UTC")
+        formatter.dateFormat = "HH:mm 'on' d MMM '(UTC)'"
+        return formatter.string(from: date)
     }
 
     private static func firstMatch(_ pattern: String, in text: String) -> [String]? {
@@ -695,16 +822,7 @@ func probeCodex() -> ServiceUsage {
         return .failure(service: "codex", error: "Codex CLI wurde nicht gefunden. Installiere die ChatGPT-App oder Codex CLI und melde dich darin an.")
     }
     do {
-        let text = try ScriptRunner.run(
-            service: "Codex",
-            command: [executable, "--no-alt-screen"],
-            slashCommand: "/status",
-            readyPrompt: "Ask Codex to do anything",
-            dialogs: [
-                DialogHandler(prompt: "Do you trust", response: [Array("\r".utf8)]),
-                DialogHandler(prompt: "Hooks need review", response: [Array("\u{001B}[B".utf8), Array("\u{001B}[B".utf8), Array("\r".utf8)]),
-            ]
-        )
+        let text = try CodexAppServer.readRateLimits(executable: executable)
         return Parsers.codex(text)
     } catch ProbeError.message(let message) {
         return .failure(service: "codex", error: message)

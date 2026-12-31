@@ -46,18 +46,63 @@ class LimitParserTests(unittest.TestCase):
         self.assertEqual([window["percent_left"] for window in result["windows"]], [81, 82])
         self.assertEqual(result["windows"][1]["resets"], "Sep 10 at 2am (Europe/Berlin)")
 
-    def test_parses_codex_status_without_progress_bar(self):
-        result = self.parse(
-            "codex",
-            """
-            5h limit: 89% left (resets 12:10)
-            Weekly limit: 98% left (resets 07:10 on 15 Sep)
-            """
-        )
+    def codex_answer(self, primary=None, secondary=None):
+        return json.dumps({
+            "id": 2,
+            "result": {
+                "accountId": "account-to-keep-private",
+                "rateLimits": {"limitId": "codex", "primary": primary, "secondary": secondary},
+            },
+        })
+
+    def test_parses_codex_rate_limits(self):
+        result = self.parse("codex", self.codex_answer(
+            primary={"usedPercent": 11, "windowDurationMins": 300, "resetsAt": 1789467011},
+            secondary={"usedPercent": 2, "windowDurationMins": 10080, "resetsAt": 1789967411},
+        ))
 
         self.assertTrue(result["ok"])
-        self.assertEqual([window["percent_used"] for window in result["windows"]], [11, 2])
-        self.assertEqual(result["windows"][0]["resets"], "12:10")
+        self.assertEqual(result["windows"], [
+            {"name": "5h limit", "percent_used": 11, "percent_left": 89, "resets": "10:10 on 15 Sep (UTC)"},
+            {"name": "Weekly limit", "percent_used": 2, "percent_left": 98, "resets": "05:10 on 21 Sep (UTC)"},
+        ])
+
+    def test_finds_the_codex_answer_among_other_lines(self):
+        answer = self.codex_answer(primary={"usedPercent": 40, "windowDurationMins": 300, "resetsAt": 1789467011})
+        result = self.parse("codex", "\n".join([
+            "Welcome from .profile",
+            '{"id":1,"result":{"userAgent":"codex"}}',
+            '{"method":"account/updated","params":{}}',
+            '{"id":2,"method":"server/request","params":{}}',
+            answer,
+        ]))
+
+        self.assertTrue(result["ok"])
+        self.assertEqual([window["percent_left"] for window in result["windows"]], [60])
+
+    def test_names_codex_windows_by_their_length(self):
+        result = self.parse("codex", self.codex_answer(
+            primary={"usedPercent": 30, "windowDurationMins": 10080, "resetsAt": 1789967411},
+        ))
+
+        self.assertEqual([window["name"] for window in result["windows"]], ["Weekly limit"])
+
+    def test_accepts_codex_windows_without_length_and_reset(self):
+        result = self.parse("codex", self.codex_answer(
+            primary={"usedPercent": 0, "windowDurationMins": None, "resetsAt": None},
+            secondary={"usedPercent": 120},
+        ))
+
+        self.assertEqual(result["windows"], [
+            {"name": "5h limit", "percent_used": 0, "percent_left": 100},
+            {"name": "Weekly limit", "percent_used": 100, "percent_left": 0},
+        ])
+
+    def test_keeps_the_codex_account_out_of_failures(self):
+        result = self.parse("codex", self.codex_answer())
+
+        self.assertFalse(result["ok"])
+        self.assertNotIn("account-to-keep-private", json.dumps(result))
 
     def test_keeps_the_available_claude_window(self):
         result = self.parse(
@@ -99,7 +144,10 @@ class LimitParserTests(unittest.TestCase):
                 self.assertIn("nicht angemeldet", result["error"])
 
     def test_reports_codex_login_requirement(self):
-        result = self.parse("codex", "You are not logged in. Run codex login.")
+        result = self.parse("codex", json.dumps({
+            "id": 2,
+            "error": {"code": -32600, "message": "codex account authentication required to read rate limits"},
+        }))
 
         self.assertFalse(result["ok"])
         self.assertEqual(

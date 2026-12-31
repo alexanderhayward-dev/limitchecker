@@ -30,7 +30,8 @@ local CLIs in parallel and normally takes about 10 to 15 seconds.
 - Claude Code CLI installed and signed in with a subscription that exposes
   `/usage`
 - ChatGPT for macOS or the standalone Codex CLI installed and signed in with a
-  subscription that exposes `/status`
+  subscription; the limits come from its `codex app-server` interface, which
+  OpenAI marks as experimental
 
 LimitChecker is not affiliated with Anthropic or OpenAI. Both CLIs own their
 authentication; each person signs in directly with those tools before opening

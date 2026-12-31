@@ -5,8 +5,12 @@ LimitChecker is designed to read subscription-limit information locally.
 ## Data it reads
 
 The native helper opens the Claude Code and Codex CLIs already installed on the
-current Mac and issues their built-in `/usage` and `/status` commands. Those
-CLIs authenticate using their own existing local sessions.
+current Mac. It issues Claude Code's built-in `/usage` command and asks Codex
+through its local `codex app-server` interface (`account/rateLimits/read`).
+Those CLIs authenticate using their own existing local sessions.
+
+Codex's answer also contains an account identifier and plan details. The helper
+passes on only the percentages and reset times and discards the rest.
 
 LimitChecker does not collect passwords, API keys, OAuth tokens, prompts, source
 code, repository paths, chat content, or account identifiers.

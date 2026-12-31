@@ -8,20 +8,26 @@ signing_identity="${CODESIGN_IDENTITY:--}"
 app_version="${LIMITCHECKER_VERSION:-0.1.0}"
 
 cd "$project_root"
+# Each architecture gets its own scratch directory, and Swift is asked where the products
+# are. Since Swift 6.4 both would otherwise land in the same directory, and the paths used
+# before still held old builds that were bundled without an error.
+typeset -A products
 for architecture in "${architectures[@]}"; do
-  swift build -c release --arch "$architecture" --product LimitChecker
-  swift build -c release --arch "$architecture" --product LimitProbe
+  build_options=(-c release --arch "$architecture" --scratch-path "$project_root/.build/$architecture")
+  swift build "${build_options[@]}" --product LimitChecker
+  swift build "${build_options[@]}" --product LimitProbe
+  products[$architecture]=$(swift build "${build_options[@]}" --show-bin-path)
 done
 
 rm -rf "$app_path"
 mkdir -p "$app_path/Contents/MacOS" "$app_path/Contents/Resources"
 lipo -create \
-  "$project_root/.build/arm64-apple-macosx/release/LimitChecker" \
-  "$project_root/.build/x86_64-apple-macosx/release/LimitChecker" \
+  "${products[arm64]}/LimitChecker" \
+  "${products[x86_64]}/LimitChecker" \
   -output "$app_path/Contents/MacOS/LimitChecker"
 lipo -create \
-  "$project_root/.build/arm64-apple-macosx/release/LimitProbe" \
-  "$project_root/.build/x86_64-apple-macosx/release/LimitProbe" \
+  "${products[arm64]}/LimitProbe" \
+  "${products[x86_64]}/LimitProbe" \
   -output "$app_path/Contents/Resources/LimitProbe"
 cp "$project_root/App/Info.plist" "$app_path/Contents/Info.plist"
 cp "$project_root/App/LimitChecker.icns" "$app_path/Contents/Resources/LimitChecker.icns"
